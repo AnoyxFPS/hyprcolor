@@ -17,13 +17,6 @@ curl -fsSL https://raw.githubusercontent.com/AnoyxFPS/hyprcolor/main/install.sh 
 This copies the app to `~/.local/bin` and adds a "Display Color" menu entry. Run it again to
 update, then run `hyprcolor quit` and open the app so the new version takes over.
 
-While this repo is private, that link only gives a 404. With access to the repo and the
-GitHub CLI logged in, use this instead:
-
-```sh
-gh api -H "Accept: application/vnd.github.raw" repos/AnoyxFPS/hyprcolor/contents/install.sh | bash
-```
-
 From a clone, run `./install.sh`.
 
 ### Start at login
