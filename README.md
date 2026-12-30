@@ -73,3 +73,7 @@ Screenshots and recordings keep the original colors. Only one program can contro
 gamma table at a time, so tools like wlsunset or gammastep conflict with it.
 
 Settings are saved in `~/.config/hyprcolor/settings.json`.
+
+## License
+
+[MIT](LICENSE)
