@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""hyprcolor: AMD Adrenalin style display colour controls for Hyprland.
+
+  hyprcolor                        open the window
+  hyprcolor set KEY VALUE [-m MON] change one setting
+  hyprcolor add KEY STEP [-m MON]  move one setting up or down, e.g. "add saturation -5"
+  hyprcolor toggle                 all corrections on/off
+  hyprcolor reset [-m MON]         back to the defaults
+  hyprcolor status                 current settings as JSON
+  hyprcolor daemon                 apply saved settings and keep them applied (run at login)
+  hyprcolor quit                   stop the daemon; colours return to normal
+
+KEY: brightness (-100..100)  contrast (0..200)  hue (-30..30)
+     saturation (0..200)     temperature (4000..10000 K)
+
+How it works: brightness, contrast and temperature go into the GPU's gamma table
+(wlr-gamma-control). Hue and saturation mix the colour channels, which a gamma table
+cannot do, so they run as a Hyprland screen shader, loaded only while they are in use.
+"""
+import array
+import fcntl
+import json
+import math
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+# key: (min, max, default, step)
+SPEC = {
+    "brightness": (-100, 100, 0, 1),
+    "contrast": (0, 200, 100, 1),
+    "hue": (-30, 30, 0, 1),
+    "saturation": (0, 200, 100, 1),
+    "temperature": (4000, 10000, 6500, 100),
+}
+DEFAULTS = {k: s[2] for k, s in SPEC.items()}
+
+RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "hyprcolor")
+SOCKET = os.path.join(RUNTIME, "daemon.sock")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                      "hyprcolor", "settings.json")
+
+
+def clean(values):
+    """fill in missing settings and keep everything inside its range"""
+    out = {}
+    for k, (lo, hi, default, _) in SPEC.items():
+        try:
+            v = float(values.get(k, default))
+            out[k] = round(min(hi, max(lo, v))) if math.isfinite(v) else default
+        except (TypeError, ValueError):
+            out[k] = default
+    return out
+
+
+# ---------------------------------------------------------------- colour maths
+
+def white_point(kelvin):
+    """RGB multipliers for a colour temperature; 6500 K is exactly neutral"""
+    def blackbody(k):  # Tanner Helland's fit
+        t = k / 100
+        r = 255 if t <= 66 else 329.698727446 * (t - 60) ** -0.1332047592
+        g = 99.4708025861 * math.log(t) - 161.1195681661 if t <= 66 \
+            else 288.1221695283 * (t - 60) ** -0.0755148492
+        b = 255 if t >= 66 else 138.5177312231 * math.log(t - 10) - 305.0447927307
+        return [min(255, max(0, c)) for c in (r, g, b)]
+    rgb = [c / n for c, n in zip(blackbody(kelvin), blackbody(6500))]
+    return [c / max(rgb) for c in rgb]
+
+
+def gamma_table(v, size):
+    """red, green and blue ramps, 16 bit"""
+    # The ends of the sliders are softened so the screen always stays readable.
+    gain = 1 + (v["contrast"] - 100) / 200
+    lift = v["brightness"] / 100 * 0.35
+    out = array.array("H")
+    for white in white_point(v["temperature"]):
+        for i in range(size):
+            y = (i / (size - 1) - 0.5) * gain + 0.5 + lift
+            out.append(round(min(1, max(0, y)) * white * 65535))
+    return out.tobytes()
+
+
+def colour_matrix(v):
+    """row-major 3x3 for hue and saturation; keeps greys grey"""
+    lr, lg, lb = 0.2126, 0.7152, 0.0722
+    a = math.radians(v["hue"])
+    c, s, sat = math.cos(a), math.sin(a), v["saturation"] / 100
+    hue = [
+        [lr + c * (1 - lr) - s * lr, lg - c * lg - s * lg, lb - c * lb + s * (1 - lb)],
+        [lr - c * lr + s * 0.143, lg + c * (1 - lg) + s * 0.140, lb - c * lb - s * 0.283],
+        [lr - c * lr - s * (1 - lr), lg - c * lg + s * lg, lb + c * (1 - lb) + s * lb],
+    ]
+    luma = (lr, lg, lb)
+    satm = [[(1 - sat) * luma[j] + (sat if i == j else 0) for j in range(3)] for i in range(3)]
+    return [[sum(satm[i][k] * hue[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def needs_shader(v):
+    return v["hue"] != 0 or v["saturation"] != 100
+
+
+def shader_source(per_output):
+    """per_output: {Hyprland monitor id: settings}, only the ones that need it"""
+    cases = ""
+    for mid, v in sorted(per_output.items()):
+        rows = ", ".join(f"vec3({', '.join(f'{x:.6f}' for x in row)})" for row in colour_matrix(v))
+        # rows are given as columns, so the vector goes on the left
+        cases += f"    if (wl_output == {mid}) c.rgb = c.rgb * mat3({rows});\n"
+    return ("#version 300 es\nprecision highp float;\nin vec2 v_texcoord;\nuniform sampler2D tex;\n"
+            "uniform int wl_output;\nlayout(location = 0) out vec4 fragColor;\nvoid main() {\n"
+            "    vec4 c = texture(tex, v_texcoord);\n" + cases +
+            "    fragColor = vec4(clamp(c.rgb, 0.0, 1.0), c.a);\n}\n")
+
+
+# ---------------------------------------------------------------- Hyprland IPC
+
+def hypr_dir():
+    return os.path.join(os.path.dirname(RUNTIME), "hypr", os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", ""))
+
+
+def hypr(request):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(3)
+        s.connect(os.path.join(hypr_dir(), ".socket.sock"))
+        s.sendall(request.encode())
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    return data.decode(errors="replace")
+
+
+class Shader:
+    """owns decoration:screen_shader while hue or saturation is in use"""
+
+    def __init__(self):
+        self.source = None    # what is loaded now
+        self.previous = ""    # the user's own shader, put back afterwards
+        self.n = 0
+
+    def set_option(self, path):
+        reply = hypr(f"eval hl.config({{ decoration = {{ screen_shader = {json.dumps(path)} }} }})")
+        if "only supported with the lua" in reply:
+            reply = hypr(f"keyword decoration:screen_shader {path}")
+        if reply.strip() != "ok":
+            raise RuntimeError(f"Hyprland refused the shader: {reply.strip()}")
+
+    def apply(self, per_output, force=False):
+        source = shader_source(per_output) if per_output else None
+        if source == self.source and not force:
+            return
+        if source is None:
+            if self.source is not None:
+                self.set_option(self.previous or "[[EMPTY]]")
+        else:
+            current = json.loads(hypr("j/getoption decoration:screen_shader")).get("str", "")
+            if not current.startswith(RUNTIME):
+                self.previous = "" if current == "[[EMPTY]]" else current
+            # Hyprland only recompiles when the path changes, so switch between two files
+            self.n ^= 1
+            path = os.path.join(RUNTIME, f"shader{self.n}.frag")
+            with open(path, "w") as f:
+                f.write(source)
+            self.set_option(path)
+        self.source = source
+
+
+# ---------------------------------------------------------------- Wayland (just enough of the wire protocol)
+
+class Wayland:
+    """Tracks outputs and holds a gamma control for each one."""
+    DISPLAY, REGISTRY = 1, 2
+
+    def __init__(self):
+        name = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(os.path.join(os.path.dirname(RUNTIME), name))
+        self.next_id = 3
+        self.buf = b""
+        self.manager = None
+        self.outputs = {}   # wl_output object id: {global, name, gamma, size, failed}
+        self.changed = False
+        self.send(self.DISPLAY, 1, struct.pack("=I", self.REGISTRY))
+        self.roundtrip()    # globals
+        if self.manager is None:
+            raise RuntimeError("the compositor has no wlr-gamma-control support")
+        self.roundtrip()    # output names and gamma sizes
+
+    def new_id(self):
+        self.next_id += 1
+        return self.next_id - 1
+
+    def send(self, obj, opcode, payload=b"", fd=None):
+        msg = struct.pack("=II", obj, (8 + len(payload)) << 16 | opcode) + payload
+        if fd is None:
+            self.sock.sendall(msg)
+        else:
+            socket.send_fds(self.sock, [msg], [fd])
+
+    @staticmethod
+    def string(data, off=0):
+        n = struct.unpack_from("=I", data, off)[0]
+        return data[off + 4:off + 3 + n].decode(errors="replace"), off + 4 + (n + 3 & ~3)
+
+    def bind(self, name, interface, version):
+        oid = self.new_id()
+        raw = interface.encode() + b"\0"
+        raw += b"\0" * (-len(raw) % 4)
+        self.send(self.REGISTRY, 0, struct.pack("=II", name, len(interface) + 1) + raw
+                  + struct.pack("=II", version, oid))
+        return oid
+
+    def roundtrip(self):
+        self.sync_id, self.synced = self.new_id(), False
+        self.send(self.DISPLAY, 0, struct.pack("=I", self.sync_id))
+        while not self.synced:
+            self.read()
+
+    def read(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise ConnectionError("the compositor closed the connection")
+        self.buf += chunk
+        while len(self.buf) >= 8:
+            obj, word = struct.unpack_from("=II", self.buf)
+            size = word >> 16
+            if len(self.buf) < size:
+                break
+            body, self.buf = self.buf[8:size], self.buf[size:]
+            self.event(obj, word & 0xFFFF, body)
+
+    def event(self, obj, op, body):
+        if obj == self.DISPLAY:
+            if op == 0:
+                raise ConnectionError("Wayland error: " + self.string(body, 8)[0])
+        elif obj == self.REGISTRY:
+            name = struct.unpack_from("=I", body)[0]
+            if op == 0:
+                interface, off = self.string(body, 4)
+                version = struct.unpack_from("=I", body, off)[0]
+                if interface == "zwlr_gamma_control_manager_v1":
+                    self.manager = self.bind(name, interface, 1)
+                    for oid in self.outputs:
+                        self.take(oid)
+                elif interface == "wl_output" and version >= 4:
+                    oid = self.bind(name, interface, 4)
+                    self.outputs[oid] = {"global": name, "name": None, "gamma": None, "size": 0, "failed": False}
+                    if self.manager is not None:
+                        self.take(oid)
+            else:
+                for oid, o in list(self.outputs.items()):
+                    if o["global"] == name:
+                        if o["gamma"]:
+                            self.send(o["gamma"], 1)
+                        self.send(oid, 0)  # wl_output.release
+                        del self.outputs[oid]
+                        self.changed = True
+        elif obj == getattr(self, "sync_id", None):
+            self.synced = True
+        elif obj in self.outputs:
+            if op == 4:
+                self.outputs[obj]["name"] = self.string(body)[0]
+                self.changed = True
+        else:
+            for o in self.outputs.values():
+                if o["gamma"] == obj:
+                    if op == 0:
+                        o["size"] = struct.unpack("=I", body)[0]
+                    else:   # failed: another program holds the gamma table
+                        self.send(obj, 1)
+                        o.update(gamma=None, size=0, failed=True)
+                    self.changed = True
+
+    def take(self, oid):
+        o = self.outputs[oid]
+        o.update(gamma=self.new_id(), size=0, failed=False)
+        self.send(self.manager, 0, struct.pack("=II", o["gamma"], oid))
+
+    def retry_failed(self):
+        for oid, o in self.outputs.items():
+            if o["failed"]:
+                self.take(oid)
+
+    def set_gamma(self, o, table):
+        fd = os.memfd_create("hyprcolor-gamma")
+        try:
+            os.write(fd, table)
+            os.lseek(fd, 0, os.SEEK_SET)
+            self.send(o["gamma"], 0, fd=fd)
+        finally:
+            os.close(fd)
+
+
+# ---------------------------------------------------------------- daemon
+
+class Daemon:
+    def __init__(self):
+        self.enabled, self.monitors = True, {}
+        try:
+            with open(CONFIG) as f:
+                d = json.load(f)
+            self.enabled = bool(d.get("enabled", True))
+            self.monitors = {k: clean(v) for k, v in d.get("monitors", {}).items()}
+        except FileNotFoundError:
+            pass
+        except (ValueError, AttributeError, TypeError) as e:
+            print(f"hyprcolor: ignoring unreadable {CONFIG}: {e}", file=sys.stderr)
+        self.wl = Wayland()
+        self.shader = Shader()
+        self.error = ""
+        self.sent = {}  # gamma object id: the settings it shows
+
+    def save(self):
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG + ".tmp", "w") as f:
+            json.dump({"enabled": self.enabled, "monitors": self.monitors}, f, indent=1)
+        os.replace(CONFIG + ".tmp", CONFIG)
+
+    def effective(self, name):
+        return self.monitors.get(name, DEFAULTS) if self.enabled else DEFAULTS
+
+    def apply(self, reloaded=False):
+        self.error = ""
+        for o in list(self.wl.outputs.values()):
+            if not (o["name"] and o["gamma"] and o["size"]):
+                continue
+            v = self.effective(o["name"])
+            key = (v["brightness"], v["contrast"], v["temperature"])
+            if self.sent.get(o["gamma"]) != key:
+                self.wl.set_gamma(o, gamma_table(v, o["size"]))
+                self.sent[o["gamma"]] = key
+        try:
+            wanted = {}
+            if any(needs_shader(self.effective(o["name"])) for o in self.wl.outputs.values() if o["name"]):
+                for m in json.loads(hypr("j/monitors")):
+                    v = self.effective(m["name"])
+                    if needs_shader(v):
+                        wanted[m["id"]] = v
+            self.shader.apply(wanted, force=reloaded)
+        except (OSError, ValueError, RuntimeError) as e:
+            self.error = str(e)
+            print("hyprcolor:", e, file=sys.stderr)
+
+    def state(self):
+        names = [o["name"] for o in self.wl.outputs.values() if o["name"]]
+        failed = [o["name"] for o in self.wl.outputs.values() if o["failed"]]
+        error = self.error
+        if failed:
+            error = "Another program controls the gamma of " + ", ".join(failed)
+        return {"enabled": self.enabled, "error": error,
+                "monitors": {n: self.monitors.get(n, DEFAULTS) for n in names}}
+
+    def handle(self, req):
+        cmd = req.get("cmd")
+        if cmd == "set":
+            names = [req["monitor"]] if req.get("monitor") else list(self.state()["monitors"])
+            for n in names:
+                if n not in self.state()["monitors"]:
+                    return {"error": f"no monitor called {n}"}
+                self.monitors[n] = clean({**self.monitors.get(n, DEFAULTS), **req["values"]})
+        elif cmd == "enable":
+            self.enabled = bool(req["value"])
+        elif cmd != "get":
+            return {"error": "unknown command"}
+        if cmd != "get":
+            self.wl.retry_failed()
+            self.dirty = True
+        return self.state()
+
+    def run(self, server):
+        stop_r, stop_w = os.pipe()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: os.write(stop_w, b"x"))
+        events = socket.socket(socket.AF_UNIX)
+        events.connect(os.path.join(hypr_dir(), ".socket2.sock"))
+        event_buf, save_at, reloaded = b"", None, False
+        self.dirty = True
+        poll = [stop_r, self.wl.sock, events, server]
+        while True:
+            # Read everything that is waiting first, so a fast drag only applies its newest value.
+            timeout = 0 if self.dirty else (max(0, save_at - time.monotonic()) if save_at else None)
+            ready = select.select(poll, [], [], timeout)[0]
+            if stop_r in ready:
+                break
+            if self.wl.sock in ready:
+                self.wl.read()
+                if self.wl.changed:
+                    self.wl.changed, self.dirty = False, True
+            if events in ready:
+                chunk = events.recv(65536)
+                if not chunk:
+                    break
+                *lines, event_buf = (event_buf + chunk).split(b"\n")
+                if any(l.startswith(b"configreloaded") for l in lines):
+                    self.dirty = reloaded = True  # a reload clears the shader option
+            if server in ready:
+                conn, _ = server.accept()
+                with conn:
+                    conn.settimeout(1)
+                    try:
+                        req = json.loads(conn.makefile("rb").readline())
+                        quitting = req.get("cmd") == "quit"
+                        reply = {"ok": True} if quitting else self.handle(req)
+                        conn.sendall(json.dumps(reply).encode() + b"\n")
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                        print("hyprcolor: bad request:", e, file=sys.stderr)
+                        continue
+                if quitting:
+                    break
+                if req.get("cmd") != "get":
+                    save_at = time.monotonic() + 0.5
+            if not ready and self.dirty:
+                self.dirty = False
+                self.apply(reloaded)
+                reloaded = False
+            if save_at and time.monotonic() >= save_at:
+                self.save()
+                save_at = None
+        if save_at:
+            self.save()
+        try:
+            self.shader.apply({})
+        except (OSError, RuntimeError, ValueError):
+            pass  # Hyprland is gone already
+
+
+def run_daemon():
+    os.makedirs(RUNTIME, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(RUNTIME, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("hyprcolor: the daemon is already running", file=sys.stderr)
+        return 0
+    daemon = Daemon()
+    if os.path.exists(SOCKET):
+        os.unlink(SOCKET)
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(SOCKET)
+        server.listen(16)
+        try:
+            daemon.run(server)
+        except ConnectionError as e:
+            print("hyprcolor:", e, file=sys.stderr)
+            return 1
+        finally:
+            os.unlink(SOCKET)
+    return 0
+
+
+# ---------------------------------------------------------------- client
+
+def request(req):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(3)
+        s.connect(SOCKET)
+        s.sendall(json.dumps(req).encode() + b"\n")
+        return json.loads(s.makefile("rb").readline())
+
+
+def ensure_daemon():
+    try:
+        return request({"cmd": "get"})
+    except OSError:
+        pass
+    os.makedirs(RUNTIME, mode=0o700, exist_ok=True)
+    with open(os.path.join(RUNTIME, "log"), "w") as log:
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "daemon"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    for _ in range(60):
+        time.sleep(0.05)
+        try:
+            return request({"cmd": "get"})
+        except OSError:
+            pass
+    raise RuntimeError(f"the daemon did not start, see {RUNTIME}/log")
+
+
+# ---------------------------------------------------------------- window
+
+CSS = """
+.hc-value { font-variant-numeric: tabular-nums; }
+.hc-temp trough { background-image: linear-gradient(to right, #ffb36b, #fff4ea 42%, #b9d0ff); }
+.hc-temp trough highlight { background: none; }
+.hc-hue trough { background-image: linear-gradient(to right, #d64fd0, #e5484d 50%, #e0a030); }
+.hc-hue trough highlight { background: none; }
+.hc-sat trough { background-image: linear-gradient(to right, #8a8a8a, #b06a6c 50%, #ff2a30); }
+.hc-sat trough highlight { background: none; }
+"""
+
+
+def run_gui():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, GLib, Gtk
+
+    rows = [("brightness", "Brightness", "", ""), ("contrast", "Contrast", "", ""),
+            ("hue", "Hue", "°", "hc-hue"), ("saturation", "Saturation", "", "hc-sat"),
+            ("temperature", "Color temperature", " K", "hc-temp")]
+
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Display Color", default_width=460, resizable=False)
+            self.loading, self.pending, self.timer = False, {}, 0
+            self.names, self.scales, self.labels, self.resets = [], {}, {}, {}
+
+            header = Adw.HeaderBar()
+            self.switch = Gtk.Switch(valign=Gtk.Align.CENTER, tooltip_text="Turn color correction on or off")
+            self.switch.connect("notify::active", self.on_switch)
+            header.pack_start(self.switch)
+            reset = Gtk.Button(label="Reset all")
+            reset.connect("clicked", lambda *_: self.reset(list(SPEC)))
+            header.pack_end(reset)
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                          margin_top=12, margin_bottom=24, margin_start=18, margin_end=18)
+            self.banner = Adw.Banner()
+            self.monitor = Gtk.DropDown(visible=False)
+            self.monitor.connect("notify::selected", lambda *_: self.on_monitor())
+            box.append(self.monitor)
+            self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+            box.append(self.body)
+            for key, title, unit, css in rows:
+                self.body.append(self.make_row(key, title, unit, css))
+
+            view = Adw.ToolbarView()
+            view.add_top_bar(header)
+            view.add_top_bar(self.banner)
+            view.set_content(box)
+            self.set_content(view)
+
+            keys = Gtk.EventControllerKey()
+            keys.connect("key-pressed", self.on_key)
+            self.add_controller(keys)
+            self.connect("notify::is-active", lambda *_: self.is_active() and self.refresh())
+            self.connect("close-request", self.on_close)
+            self.refresh()
+            self.poll = GLib.timeout_add(500, self.on_poll)  # follow changes made with the command line
+
+        def make_row(self, key, title, unit, css):
+            lo, hi, default, step = SPEC[key]
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            top = Gtk.Box(spacing=6)
+            top.append(Gtk.Label(label=title, xalign=0, hexpand=True, css_classes=["heading"]))
+            value = Gtk.Label(css_classes=["hc-value", "dim-label"])
+            top.append(value)
+            button = Gtk.Button(icon_name="edit-undo-symbolic", css_classes=["flat", "circular"],
+                                tooltip_text=f"Reset {title.lower()}")
+            button.connect("clicked", lambda *_: self.reset([key]))
+            top.append(button)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+            scale.set_draw_value(False)
+            scale.add_mark(default, Gtk.PositionType.BOTTOM, None)
+            scale.update_property([Gtk.AccessibleProperty.LABEL], [title])
+            if css:
+                scale.add_css_class(css)
+            scale.connect("value-changed", self.on_scale, key, unit)
+            row.append(top)
+            row.append(scale)
+            self.scales[key], self.labels[key], self.resets[key] = scale, value, button
+            self.show_value(key, default, unit)
+            return row
+
+        def show_value(self, key, v, unit):
+            self.labels[key].set_label(f"{v}{unit}")
+            self.resets[key].set_sensitive(v != SPEC[key][2])
+
+        def call(self, req):
+            try:
+                try:
+                    state = request(req)
+                except OSError:
+                    ensure_daemon()
+                    state = request(req)
+            except (OSError, RuntimeError, ValueError) as e:
+                state = {"error": str(e)}
+            self.banner.set_title(GLib.markup_escape_text(state.get("error") or ""))
+            self.banner.set_revealed(bool(state.get("error")))
+            return state
+
+        def current(self):
+            i = self.monitor.get_selected()
+            return self.names[i] if i < len(self.names) else None
+
+        def refresh(self):
+            if self.pending:
+                return
+            self.state = self.call({"cmd": "get"})
+            if "monitors" not in self.state:
+                return
+            self.loading = True
+            names = sorted(self.state["monitors"])
+            if names != self.names:
+                keep, self.names = self.current(), names
+                self.monitor.set_model(Gtk.StringList.new(names))
+                self.monitor.set_visible(len(names) > 1)
+                if keep in names:
+                    self.monitor.set_selected(names.index(keep))
+            self.switch.set_active(self.state["enabled"])
+            self.body.set_sensitive(self.state["enabled"])
+            for key, v in self.state["monitors"].get(self.current(), DEFAULTS).items():
+                step = SPEC[key][3]
+                if round(self.scales[key].get_value() / step) * step != v:  # leave a drag in progress alone
+                    self.scales[key].set_value(v)
+            self.loading = False
+
+        def on_poll(self):
+            self.refresh()
+            return GLib.SOURCE_CONTINUE
+
+        def on_monitor(self):
+            if not self.loading:
+                self.refresh()
+
+        def on_switch(self, *_):
+            if not self.loading:
+                self.flush()
+                self.call({"cmd": "enable", "value": self.switch.get_active()})
+                self.body.set_sensitive(self.switch.get_active())
+
+        def on_scale(self, scale, key, unit):
+            step = SPEC[key][3]
+            v = round(scale.get_value() / step) * step
+            self.show_value(key, v, unit)
+            if self.loading or not self.current():
+                return
+            self.pending.setdefault(self.current(), {})[key] = v
+            if not self.timer:
+                self.timer = GLib.timeout_add(33, self.flush)
+
+        def flush(self):
+            if self.timer:
+                GLib.source_remove(self.timer)
+                self.timer = 0
+            pending, self.pending = self.pending, {}
+            for name, values in pending.items():
+                self.call({"cmd": "set", "monitor": name, "values": values})
+            return GLib.SOURCE_REMOVE
+
+        def reset(self, keys):
+            for key in keys:
+                self.scales[key].set_value(DEFAULTS[key])
+
+        def on_key(self, _c, keyval, _code, _mods):
+            if keyval == Gdk.KEY_Escape:
+                self.close()
+                return True
+            return False
+
+        def on_close(self, *_):
+            GLib.source_remove(self.poll)
+            self.flush()
+            return False
+
+    def activate(app):
+        win = app.get_active_window()
+        if not win:
+            css = Gtk.CssProvider()
+            css.load_from_string(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            win = Window(app)
+        win.present()
+
+    GLib.set_prgname("hyprcolor")
+    app = Adw.Application(application_id="io.github.hyprcolor")
+    app.connect("activate", activate)
+    return app.run([])
+
+
+# ---------------------------------------------------------------- command line
+
+def main():
+    import argparse
+    p = argparse.ArgumentParser(prog="hyprcolor", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+    for name in ("daemon", "toggle", "status", "quit"):
+        sub.add_parser(name)
+    for name in ("set", "add"):
+        s = sub.add_parser(name)
+        s.add_argument("key", choices=SPEC)
+        s.add_argument("value", type=float)
+        s.add_argument("-m", "--monitor")
+    sub.add_parser("reset").add_argument("-m", "--monitor")
+    a = p.parse_args()
+
+    if a.cmd is None:
+        return run_gui()
+    if a.cmd == "daemon":
+        return run_daemon()
+    if a.cmd == "quit":
+        try:
+            request({"cmd": "quit"})
+        except OSError:
+            print("hyprcolor: the daemon is not running")
+        return 0
+    state = ensure_daemon()
+    if a.cmd == "toggle":
+        state = request({"cmd": "enable", "value": not state["enabled"]})
+    elif a.cmd == "reset":
+        state = request({"cmd": "set", "monitor": a.monitor, "values": DEFAULTS})
+    elif a.cmd in ("set", "add"):
+        for name in [a.monitor] if a.monitor else list(state["monitors"]):
+            v = state["monitors"].get(name, DEFAULTS)[a.key] + a.value if a.cmd == "add" else a.value
+            state = request({"cmd": "set", "monitor": name, "values": {a.key: v}})
+            if "monitors" not in state:
+                break
+    if a.cmd == "status":
+        print(json.dumps(state, indent=1))
+    if state.get("error"):
+        print("hyprcolor:", state["error"], file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError) as e:
+        sys.exit(f"hyprcolor: {e}")

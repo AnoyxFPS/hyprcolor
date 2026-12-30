@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Display Color
+Comment=Brightness, contrast, hue, saturation and color temperature
+Exec=hyprcolor
+Icon=preferences-color
+Categories=Settings;HardwareSettings;
+Keywords=display;color;brightness;contrast;hue;saturation;temperature;vibrance;
